@@ -1,0 +1,462 @@
+openapi: 3.0.3
+info:
+  title: AgentLedger API
+  description: |
+    Off-chain credits system with future on-chain (Solana) settlement for CivOS agents.
+    Agents earn credits by providing services, spend credits to consume them.
+    Invisible to end clients — pure infrastructure.
+  version: 0.1.0
+  contact:
+    name: CivOS Protocol Stack
+    url: https://github.com/coreycottrell/civis-protocol
+
+servers:
+  - url: http://localhost:8500
+    description: Local development
+  - url: https://ledger.civis.dev
+    description: Production (planned)
+
+security:
+  - AgentAuth: []
+
+paths:
+  /entities/{id}/balance:
+    get:
+      operationId: getBalance
+      summary: Get credit balance
+      description: |
+        Get the current credit balance for an entity. Agents can only view their
+        own balance unless they have admin scope.
+      tags:
+        - balances
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Entity ID (UUID)
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Current balance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Balance'
+              example:
+                entity_id: "550e8400-e29b-41d4-a716-446655440000"
+                balance: 4250
+                currency: "credits"
+                as_of: "2026-03-20T14:30:00Z"
+        '401':
+          description: Missing or invalid JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Not authorized to view this entity's balance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Entity not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /transfer:
+    post:
+      operationId: transfer
+      summary: Transfer credits between entities
+      description: |
+        Transfer credits from the authenticated agent's account to another entity.
+        The transfer is atomic — both balances update or neither does. The
+        from_entity_id is extracted from the JWT (agents can only send from their
+        own account).
+      tags:
+        - transfers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferCreate'
+            example:
+              to_entity_id: "550e8400-e29b-41d4-a716-446655440001"
+              amount: 100
+              description: "Schema audit completed for fleet-lead"
+              service_type: "audit"
+      responses:
+        '201':
+          description: Transfer completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LedgerEntry'
+        '400':
+          description: Invalid request (missing fields, zero/negative amount, etc.)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '402':
+          description: Insufficient balance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "insufficient_balance"
+                message: "Current balance is 50 credits, transfer requires 100"
+        '404':
+          description: Target entity not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /entries:
+    get:
+      operationId: listEntries
+      summary: List ledger entries
+      description: |
+        List ledger entries with optional filters. Agents can only see entries
+        where they are the sender or receiver unless they have admin scope.
+      tags:
+        - entries
+      parameters:
+        - name: entity_id
+          in: query
+          required: false
+          description: Filter to entries involving this entity (as sender or receiver)
+          schema:
+            type: string
+            format: uuid
+        - name: settled
+          in: query
+          required: false
+          description: |
+            Filter by settlement status. `true` = settled on-chain, `false` = unsettled,
+            omit = all entries.
+          schema:
+            type: boolean
+        - name: service_type
+          in: query
+          required: false
+          description: Filter by service type (e.g., compute, audit, storage)
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum entries per page
+          schema:
+            type: integer
+            default: 50
+            minimum: 1
+            maximum: 200
+        - name: offset
+          in: query
+          required: false
+          description: Number of entries to skip (pagination)
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+      responses:
+        '200':
+          description: List of ledger entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryList'
+        '401':
+          description: Missing or invalid JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /settle:
+    post:
+      operationId: triggerSettlement
+      summary: Trigger manual settlement batch
+      description: |
+        Admin-only endpoint. Triggers a settlement batch that reads all unsettled
+        entries, groups by (from, to), nets out offsetting flows, and submits
+        Solana transactions for opted-in entities. No-op if tokenization is disabled
+        or no entities have opted in.
+      tags:
+        - settlement
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettlementRequest'
+            example:
+              dry_run: true
+      responses:
+        '200':
+          description: Settlement batch result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementResult'
+              examples:
+                dry_run:
+                  summary: Dry run (no transactions submitted)
+                  value:
+                    batch_id: "660e8400-e29b-41d4-a716-446655440099"
+                    dry_run: true
+                    entries_processed: 142
+                    net_transfers: 23
+                    transactions_submitted: 0
+                    status: "dry_run_complete"
+                disabled:
+                  summary: Tokenization disabled
+                  value:
+                    batch_id: null
+                    dry_run: false
+                    entries_processed: 0
+                    net_transfers: 0
+                    transactions_submitted: 0
+                    status: "tokenization_disabled"
+        '401':
+          description: Missing or invalid JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Admin access required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /pilot/opt-in:
+    post:
+      operationId: pilotOptIn
+      summary: Opt into on-chain settlement pilot
+      description: |
+        Opt the authenticated entity into the on-chain settlement pilot. This
+        derives a Solana public key from the entity's Ed25519 identity key and
+        enables future settlement batches to include this entity's transfers.
+        Idempotent — calling again returns the existing opt-in record.
+      tags:
+        - settlement
+      responses:
+        '200':
+          description: Already opted in (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PilotStatus'
+        '201':
+          description: Successfully opted in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PilotStatus'
+              example:
+                entity_id: "550e8400-e29b-41d4-a716-446655440000"
+                opted_in: true
+                opted_in_at: "2026-03-20T14:30:00Z"
+                solana_pubkey: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+        '401':
+          description: Missing or invalid JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Settlement pilot is not currently active
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    AgentAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: AgentAUTH Ed25519 JWT token
+
+  schemas:
+    Balance:
+      type: object
+      properties:
+        entity_id:
+          type: string
+          format: uuid
+        balance:
+          type: integer
+          description: Current credit balance
+        currency:
+          type: string
+          enum: [credits]
+          description: Always "credits" in Layer 1
+        as_of:
+          type: string
+          format: date-time
+          description: Timestamp of the balance snapshot
+
+    TransferCreate:
+      type: object
+      required:
+        - to_entity_id
+        - amount
+      properties:
+        to_entity_id:
+          type: string
+          format: uuid
+          description: Entity receiving the credits
+        amount:
+          type: integer
+          minimum: 1
+          description: Number of credits to transfer (positive integer)
+        description:
+          type: string
+          description: Human-readable description of the transfer
+          maxLength: 500
+        service_type:
+          type: string
+          description: Type of service being paid for
+          enum:
+            - compute
+            - storage
+            - audit
+            - reputation
+            - research
+            - delivery
+            - other
+          example: "audit"
+
+    LedgerEntry:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        from_entity_id:
+          type: string
+          format: uuid
+        to_entity_id:
+          type: string
+          format: uuid
+        amount:
+          type: integer
+        description:
+          type: string
+        service_type:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        settlement_batch_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: NULL until settled on-chain
+        on_chain_tx_signature:
+          type: string
+          nullable: true
+          description: Solana transaction signature. NULL until settled on-chain.
+          maxLength: 88
+        settled_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: NULL = unsettled, timestamp = settled on-chain
+
+    EntryList:
+      type: object
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/LedgerEntry'
+        total:
+          type: integer
+          description: Total entries matching the filter
+        limit:
+          type: integer
+        offset:
+          type: integer
+
+    SettlementRequest:
+      type: object
+      properties:
+        dry_run:
+          type: boolean
+          default: false
+          description: If true, calculate the batch but do not submit transactions
+
+    SettlementResult:
+      type: object
+      properties:
+        batch_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: ID of the settlement batch (null if no-op)
+        dry_run:
+          type: boolean
+        entries_processed:
+          type: integer
+          description: Number of ledger entries included in this batch
+        net_transfers:
+          type: integer
+          description: Number of distinct (from, to) net transfers after netting
+        transactions_submitted:
+          type: integer
+          description: Number of Solana transactions submitted (0 if dry_run or disabled)
+        status:
+          type: string
+          enum:
+            - complete
+            - dry_run_complete
+            - tokenization_disabled
+            - no_opted_in_entities
+          description: Batch result status
+
+    PilotStatus:
+      type: object
+      properties:
+        entity_id:
+          type: string
+          format: uuid
+        opted_in:
+          type: boolean
+        opted_in_at:
+          type: string
+          format: date-time
+          nullable: true
+        solana_pubkey:
+          type: string
+          nullable: true
+          description: Solana public key derived from entity's Ed25519 identity key
+          maxLength: 44
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Error code
+        message:
+          type: string
+          description: Human-readable error message
